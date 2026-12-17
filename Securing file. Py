@@ -1,0 +1,201 @@
+import getpass
+import hashlib
+import hmac
+import os
+import secrets
+import struct
+
+MAGIC = b"PYFENC01"
+KDF_SCRYPT = 1
+KDF_PBKDF2 = 2
+
+SALT_LEN = 16
+NONCE_LEN = 16
+TAG_LEN = 32
+CHUNK = 64 * 1024
+
+SCRYPT_N = 2 ** 15
+SCRYPT_R = 8
+SCRYPT_P = 1
+PBKDF2_ITERS = 600_000
+
+HEADER_FMT = ">8sBIBB16s16s"
+HEADER_LEN = struct.calcsize(HEADER_FMT)
+
+
+def derive_keys(password: str, salt: bytes, kdf: int, cost: int, r: int, p: int):
+    pw = password.encode("utf-8")
+    if kdf == KDF_SCRYPT:
+        material = hashlib.scrypt(
+            pw, salt=salt, n=cost, r=r, p=p,
+            maxmem=128 * 1024 * 1024, dklen=64,
+        )
+    elif kdf == KDF_PBKDF2:
+        material = hashlib.pbkdf2_hmac("sha256", pw, salt, cost, dklen=64)
+    else:
+        raise ValueError("Unknown key derivation method.")
+    return material[:32], material[32:]
+
+
+def keystream(enc_key: bytes, nonce: bytes, index: int, length: int) -> bytes:
+    return hashlib.shake_256(
+        enc_key + nonce + index.to_bytes(8, "big")
+    ).digest(length)
+
+
+def xor_bytes(data: bytes, ks: bytes) -> bytes:
+    n = len(data)
+    if n == 0:
+        return b""
+    return (int.from_bytes(data, "big") ^ int.from_bytes(ks, "big")).to_bytes(n, "big")
+
+
+def ask_password(confirm: bool) -> str:
+    while True:
+        try:
+            pw = getpass.getpass("Enter password: ")
+        except Exception:
+            pw = input("Enter password: ")
+        if not pw:
+            print("Password cannot be empty. Try again.")
+            continue
+        if confirm:
+            try:
+                pw2 = getpass.getpass("Confirm password: ")
+            except Exception:
+                pw2 = input("Confirm password: ")
+            if pw != pw2:
+                print("Passwords do not match. Try again.")
+                continue
+        return pw
+
+
+def encrypt_file(in_path: str, out_path: str, password: str):
+    salt = secrets.token_bytes(SALT_LEN)
+    nonce = secrets.token_bytes(NONCE_LEN)
+
+    try:
+        kdf, cost, r, p = KDF_SCRYPT, SCRYPT_N, SCRYPT_R, SCRYPT_P
+        enc_key, mac_key = derive_keys(password, salt, kdf, cost, r, p)
+    except (AttributeError, ValueError, MemoryError):
+        kdf, cost, r, p = KDF_PBKDF2, PBKDF2_ITERS, 0, 0
+        enc_key, mac_key = derive_keys(password, salt, kdf, cost, r, p)
+
+    header = struct.pack(HEADER_FMT, MAGIC, kdf, cost, r, p, salt, nonce)
+    mac = hmac.new(mac_key, header, hashlib.sha256)
+    tmp_path = out_path + ".tmp"
+
+    try:
+        with open(in_path, "rb") as fin, open(tmp_path, "wb") as fout:
+            fout.write(header)
+            index = 0
+            while True:
+                chunk = fin.read(CHUNK)
+                if not chunk:
+                    break
+                ct = xor_bytes(chunk, keystream(enc_key, nonce, index, len(chunk)))
+                mac.update(ct)
+                fout.write(ct)
+                index += 1
+            fout.write(mac.digest())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def decrypt_file(in_path: str, out_path: str, password: str):
+    total = os.path.getsize(in_path)
+    if total < HEADER_LEN + TAG_LEN:
+        raise ValueError("File is too small or not a valid encrypted file.")
+
+    with open(in_path, "rb") as fin:
+        header = fin.read(HEADER_LEN)
+        magic, kdf, cost, r, p, salt, nonce = struct.unpack(HEADER_FMT, header)
+        if magic != MAGIC:
+            raise ValueError("Invalid file header.")
+
+        enc_key, mac_key = derive_keys(password, salt, kdf, cost, r, p)
+        ct_len = total - HEADER_LEN - TAG_LEN
+
+        mac = hmac.new(mac_key, header, hashlib.sha256)
+        remaining = ct_len
+        while remaining > 0:
+            data = fin.read(min(CHUNK, remaining))
+            if not data:
+                raise ValueError("File is truncated.")
+            mac.update(data)
+            remaining -= len(data)
+
+        tag = fin.read(TAG_LEN)
+        if not hmac.compare_digest(mac.digest(), tag):
+            raise ValueError("Wrong password or file has been modified.")
+
+        tmp_path = out_path + ".tmp"
+        try:
+            fin.seek(HEADER_LEN)
+            with open(tmp_path, "wb") as fout:
+                remaining = ct_len
+                index = 0
+                while remaining > 0:
+                    data = fin.read(min(CHUNK, remaining))
+                    pt = xor_bytes(data, keystream(enc_key, nonce, index, len(data)))
+                    fout.write(pt)
+                    remaining -= len(data)
+                    index += 1
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+
+def main():
+    print("--- File Encryption / Decryption ---")
+    print("1. Encrypt a file")
+    print("2. Decrypt a file")
+    choice = input("Choose (1 or 2): ").strip()
+
+    if choice not in ("1", "2"):
+        print("Invalid choice. Please enter 1 or 2.")
+        return
+
+    file_path = input("Enter file name (e.g. test.txt): ").strip()
+    if not os.path.isfile(file_path):
+        print(f"File '{file_path}' not found in current folder.")
+        return
+
+    if choice == "1":
+        out_path = file_path + ".enc"
+        if os.path.exists(out_path):
+            overwrite = input(f"'{out_path}' already exists. Overwrite? (y/n): ").strip().lower()
+            if overwrite != "y":
+                print("Cancelled.")
+                return
+        password = ask_password(confirm=True)
+        encrypt_file(file_path, out_path, password)
+        print(f"Success! Encrypted -> {out_path}")
+
+    else:
+        if file_path.endswith(".enc"):
+            out_path = file_path[:-4]
+        else:
+            out_path = file_path + ".dec"
+        if os.path.abspath(out_path) == os.path.abspath(file_path):
+            out_path = file_path + ".decrypted"
+        if os.path.exists(out_path):
+            overwrite = input(f"'{out_path}' already exists. Overwrite? (y/n): ").strip().lower()
+            if overwrite != "y":
+                print("Cancelled.")
+                return
+        password = ask_password(confirm=False)
+        try:
+            decrypt_file(file_path, out_path, password)
+            print(f"Success! Decrypted -> {out_path}")
+        except ValueError as e:
+            print(f"Failed: {e}")
+
+
+if __name__ == "__main__":
+    main()
